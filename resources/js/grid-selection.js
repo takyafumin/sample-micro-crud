@@ -67,7 +67,17 @@ export function setupGridSelection() {
     // "rowId\0field" of cells a batch update (paste/clear/undo/...) is about
     // to overwrite. Their editors don't open meanwhile, or the response
     // would replace the editor and whatever was typed into it.
-    const pendingBatchCells = new Set();
+    // A count per cell, since batches queued back to back can share cells.
+    const pendingBatchCells = new Map();
+    const markPending = (keys) => keys.forEach((key) => pendingBatchCells.set(key, (pendingBatchCells.get(key) ?? 0) + 1));
+    const unmarkPending = (keys) => keys.forEach((key) => {
+        const count = (pendingBatchCells.get(key) ?? 1) - 1;
+        if (count > 0) {
+            pendingBatchCells.set(key, count);
+        } else {
+            pendingBatchCells.delete(key);
+        }
+    });
     const tdKey = (td) => `${td.closest('tr')?.dataset.rowId}\u0000${td.dataset.field}`;
     /** A cell whose content is about to be replaced by a response. */
     const cellBusy = (td) => pendingBatchCells.has(tdKey(td))
@@ -695,11 +705,11 @@ export function setupGridSelection() {
             return [];
         }
         const keys = unique.map((change) => cellKey(change.id, change.field));
-        keys.forEach((key) => pendingBatchCells.add(key));
+        markPending(keys);
         try {
             return await sendUniqueChanges(unique);
         } finally {
-            keys.forEach((key) => pendingBatchCells.delete(key));
+            unmarkPending(keys);
         }
     }
 
@@ -762,12 +772,12 @@ export function setupGridSelection() {
      */
     function enqueueBatch(changes) {
         const keys = changes.map((change) => cellKey(change.id, change.field));
-        keys.forEach((key) => pendingBatchCells.add(key));
+        markPending(keys);
         enqueue(async () => {
             try {
                 pushHistory(await sendChanges(changes));
             } finally {
-                keys.forEach((key) => pendingBatchCells.delete(key));
+                unmarkPending(keys);
             }
         });
     }
@@ -1117,34 +1127,57 @@ export function setupGridSelection() {
                     openCellEditor(td, { selectAll: false, replace: true });
                     return;
                 }
-                // Its save/batch is still in flight: keep the keystroke and
-                // open the cell as soon as the response has replaced it.
+                // Its save/batch is still in flight: keep what's typed and
+                // open the cell once the response has replaced it.
                 event.preventDefault();
-                const id = td.closest('tr').dataset.rowId;
-                const fieldName = td.dataset.field;
-                const typed = event.key;
-                let tries = 0;
-                const retry = () => {
-                    const cell = tdFor(id, fieldName);
-                    if (!cell) {
-                        return;
-                    }
-                    if (cellBusy(cell)) {
-                        if (++tries < 200) {
-                            setTimeout(retry, 25);
-                        }
-                        return;
-                    }
-                    openCellEditor(cell, { selectAll: false, replace: true });
-                    const input = cell.querySelector('[name="value"]');
-                    if (input && document.activeElement === input) {
-                        input.value += typed;
-                    }
-                };
-                setTimeout(retry, 25);
+                bufferTyping(td, event.key);
             }
         }
     });
+
+    // Keystrokes typed on a cell whose save/batch is still in flight: one
+    // buffer for one cell, opened once (replacing the value with everything
+    // typed) when the cell is free. Dropped if the active cell moved away or
+    // another editor took focus meanwhile.
+    let pendingTyping = null; // { id, field, text, tries }
+
+    function bufferTyping(td, key) {
+        const id = td.closest('tr').dataset.rowId;
+        const field = td.dataset.field;
+        if (pendingTyping && pendingTyping.id === id && pendingTyping.field === field) {
+            pendingTyping.text += key;
+            return;
+        }
+        pendingTyping = { id, field, text: key, tries: 0 };
+        setTimeout(flushTyping, 25);
+    }
+
+    function flushTyping() {
+        const pending = pendingTyping;
+        if (!pending) {
+            return;
+        }
+        const cell = tdFor(pending.id, pending.field);
+        if (!cell || !anchorCell || cellAt(anchorCell) !== cell || focusedCellEditor()) {
+            pendingTyping = null;
+            return;
+        }
+        if (cellBusy(cell)) {
+            if (++pending.tries < 200) {
+                setTimeout(flushTyping, 25);
+            } else {
+                pendingTyping = null;
+                showToast('保存の完了を待てなかったため、入力を取り消しました。もう一度入力してください。');
+            }
+            return;
+        }
+        pendingTyping = null;
+        openCellEditor(cell, { selectAll: false, replace: true });
+        const input = cell.querySelector('[name="value"]');
+        if (input && document.activeElement === input) {
+            input.value = pending.text;
+        }
+    }
 
     // ------------------------------------------------------------------
     // Toast for batch results (rejected cells, network errors).
