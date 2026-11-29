@@ -140,4 +140,23 @@ class TaskBatchCellUpdateTest extends TestCase
         $response->assertJsonPath('results.1.after', "a\nb");
         $this->assertSame("a\nb", $task->fresh()->notes);
     }
+
+    public function test_duplicate_cells_last_one_wins_and_deleted_rows_are_reported(): void
+    {
+        $task = Task::create(['title' => 'A']);
+        $deleted = Task::create(['title' => 'B']);
+        $deleted->delete();
+
+        $response = $this->patchCells([
+            ['id' => $task->id, 'field' => 'title', 'value' => 'first'],
+            ['id' => $task->id, 'field' => 'title', 'value' => 'second'],
+            ['id' => $deleted->id, 'field' => 'title', 'value' => 'x'],
+        ]);
+
+        $response->assertOk();
+        $response->assertJsonPath('results.1.after', 'second');
+        $response->assertJsonPath('results.2.ok', false);
+        $response->assertJsonPath('results.2.error', 'この行は削除されています');
+        $this->assertSame('second', $task->fresh()->title);
+    }
 }

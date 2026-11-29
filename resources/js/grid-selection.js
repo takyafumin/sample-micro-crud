@@ -1,4 +1,5 @@
 import { formatTsv, parseTsv } from './tsv';
+import { planPaste } from './grid-paste';
 
 /**
  * Spreadsheet-style rectangular range selection + copy/paste for any <table
@@ -63,6 +64,16 @@ export function setupGridSelection() {
     // Set by Enter in a cell editor (which commits and moves down) so the
     // Enter keyup handler doesn't immediately open the cell moved to.
     let suppressEnterKeyup = false;
+    // "rowId\0field" of cells a batch update (paste/clear/undo/...) is about
+    // to overwrite. Their editors don't open meanwhile, or the response
+    // would replace the editor and whatever was typed into it.
+    const pendingBatchCells = new Set();
+    const tdKey = (td) => `${td.closest('tr')?.dataset.rowId}\u0000${td.dataset.field}`;
+    /** A cell whose content is about to be replaced by a response. */
+    const cellBusy = (td) => pendingBatchCells.has(tdKey(td))
+        || td.querySelector('[name="value"]')?.classList.contains('htmx-request');
+    // While true, a focus change is ours (the copy fallback), not the user's.
+    let ignoreFocusChanges = false;
 
     const getRows = () => [...table.querySelectorAll('tbody > tr[data-row-id]')];
     const getCells = (row) => [...row.querySelectorAll('td[data-field]')];
@@ -235,7 +246,7 @@ export function setupGridSelection() {
         }
     }, true);
     document.addEventListener('focusin', (event) => {
-        if (!event.target.closest?.('td[data-field]')) {
+        if (!ignoreFocusChanges && !event.target.closest?.('td[data-field]')) {
             keyboardActive = false;
         }
     });
@@ -256,6 +267,17 @@ export function setupGridSelection() {
             if (field !== document.activeElement && !exceptTd?.contains(field) && field.getClientRects().length > 0) {
                 // Bubbles to the cell's x-on:keydown.escape: restore + close.
                 field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                // Hide it right away too, mirroring openCellEditor's manual
+                // reveal: if it's closed before Alpine's x-show ever applied
+                // the open state (e.g. click then Tab within a frame), x-show
+                // sees no change and would leave the revealed editor showing.
+                const root = field.closest('[x-data]');
+                const editor = field.closest('[x-show]');
+                if (root && editor && root.contains(editor) && !window.Alpine?.$data(root).editing) {
+                    editor.style.display = 'none';
+                    const display = root.querySelector(':scope > span[x-show]');
+                    display?.style.removeProperty('display');
+                }
             }
         });
     }
@@ -350,7 +372,7 @@ export function setupGridSelection() {
         // Clicking the padding of the cell being edited blurs its field, which
         // fires change -> PATCH; the response will replace this cell, so
         // re-focusing the doomed field would silently drop anything typed.
-        if (field.classList.contains('htmx-request')) {
+        if (cellBusy(td)) {
             return;
         }
 
@@ -515,9 +537,20 @@ export function setupGridSelection() {
             return;
         }
 
-        event.preventDefault();
         const td = field.closest('td[data-field]');
         const pos = cellPosition(td);
+        if (event.key === 'Tab' && pos) {
+            const colCount = getCells(td.closest('tr')).length;
+            if (event.shiftKey ? pos.colIndex === 0 : pos.colIndex === colCount - 1) {
+                // At the table's edge Tab leaves the grid as usual; the field
+                // blurs (committing a change) and is closed once focus moved.
+                keyboardActive = false;
+                setTimeout(() => closeOtherEditors(), 0);
+                return;
+            }
+        }
+
+        event.preventDefault();
         if (pos) {
             anchorCell = pos;
         }
@@ -661,6 +694,16 @@ export function setupGridSelection() {
         if (unique.length === 0) {
             return [];
         }
+        const keys = unique.map((change) => cellKey(change.id, change.field));
+        keys.forEach((key) => pendingBatchCells.add(key));
+        try {
+            return await sendUniqueChanges(unique);
+        } finally {
+            keys.forEach((key) => pendingBatchCells.delete(key));
+        }
+    }
+
+    async function sendUniqueChanges(unique) {
 
         let data;
         try {
@@ -696,7 +739,9 @@ export function setupGridSelection() {
             }
             applied.push({ id: String(result.id), field: result.field, before: result.before, after: result.after });
             const td = tdFor(result.id, result.field);
-            if (td) {
+            // Defensive: never replace an editor the user is typing in or
+            // saving from (it'll show the server's value after its own save).
+            if (td && !td.contains(document.activeElement) && !td.querySelector('.htmx-request')) {
                 td.innerHTML = result.html;
                 window.htmx?.process(td);
             }
@@ -709,6 +754,22 @@ export function setupGridSelection() {
         }
 
         return applied;
+    }
+
+    /**
+     * Queues a batch that becomes one undo step. Its cells count as pending
+     * right away, so they can't be opened while it waits in the queue.
+     */
+    function enqueueBatch(changes) {
+        const keys = changes.map((change) => cellKey(change.id, change.field));
+        keys.forEach((key) => pendingBatchCells.add(key));
+        enqueue(async () => {
+            try {
+                pushHistory(await sendChanges(changes));
+            } finally {
+                keys.forEach((key) => pendingBatchCells.delete(key));
+            }
+        });
     }
 
     /** Selects the bounding box of the given cells that are on screen. */
@@ -799,9 +860,7 @@ export function setupGridSelection() {
 
     function clearRange(range) {
         const items = rangeItems(range).filter((item) => !UNCLEARABLE_FIELDS.has(item.field));
-        enqueue(async () => {
-            pushHistory(await sendChanges(items.map((item) => ({ ...item, value: '' }))));
-        });
+        enqueueBatch(items.map((item) => ({ ...item, value: '' })));
     }
 
     function pasteText(text) {
@@ -813,20 +872,9 @@ export function setupGridSelection() {
         if (text === '') {
             return;
         }
-        const block = parseTsv(text);
-        const blockHeight = block.length;
-        const blockWidth = Math.max(...block.map((row) => row.length));
-        const selHeight = range.rowEnd - range.rowStart + 1;
-        const selWidth = range.colEnd - range.colStart + 1;
         const colCount = getCells(rows[0]).length;
-
-        // As in Sheets/Excel: a selection that's an exact multiple of the
-        // copied block (including a single value into any range) is filled by
-        // repeating it; otherwise the block is pasted once from the top-left
-        // cell. Either way it's cut off at the table's last row/column.
-        const tile = selHeight % blockHeight === 0 && selWidth % blockWidth === 0;
-        const height = Math.min(tile ? selHeight : blockHeight, rows.length - range.rowStart);
-        const width = Math.min(tile ? selWidth : blockWidth, colCount - range.colStart);
+        const plan = planPaste(parseTsv(text), range, rows.length, colCount);
+        const { height, width } = plan;
 
         const changes = [];
         for (let r = 0; r < height; r++) {
@@ -837,7 +885,7 @@ export function setupGridSelection() {
                     changes.push({
                         id: rows[range.rowStart + r].dataset.rowId,
                         field: td.dataset.field,
-                        value: block[r % blockHeight][c % blockWidth] ?? '',
+                        value: plan.valueAt(r, c),
                         text: true,
                     });
                 }
@@ -863,13 +911,11 @@ export function setupGridSelection() {
         anchorCell = topLeft;
         currentRange = highlightRange(topLeft, { rowIndex: range.rowStart + height - 1, colIndex: range.colStart + width - 1 });
 
-        enqueue(async () => {
-            pushHistory(await sendChanges([...clears, ...changes]));
-        });
+        enqueueBatch([...clears, ...changes]);
     }
 
-    // Set on a grid Ctrl/Cmd+C/X/V keydown; cleared by the matching native
-    // event. Still set shortly after means the browser didn't fire one.
+    // Set on a grid Ctrl/Cmd+V keydown; cleared by the native paste event.
+    // Still set shortly after means the browser didn't fire one.
     let pendingClipboardKey = null;
 
     function handleCopyOrCut(clipboardData, isCut) {
@@ -891,7 +937,64 @@ export function setupGridSelection() {
         );
     }
 
+    // Set while our own keydown handler triggers a copy, so the copy event
+    // it fires is handled as a cut when Ctrl/Cmd+X was pressed.
+    let clipboardIntent = null;
+
+    /**
+     * Ctrl/Cmd+C/X on the grid. Runs within the keydown itself (a user
+     * gesture), since Safari neither fires copy/cut without a selection nor
+     * allows navigator.clipboard.writeText later on: first through
+     * execCommand('copy'), which fires the copy event handled below; failing
+     * that, from a hidden selected textarea; and last the Clipboard API.
+     */
+    function copyFromKeyboard(isCut) {
+        clipboardIntent = isCut ? 'cut' : 'copy';
+        try {
+            document.execCommand('copy');
+        } catch {
+            // Not supported: clipboardIntent stays set and the fallbacks run.
+        }
+        if (clipboardIntent === null) {
+            return; // handled by onClipboardEvent
+        }
+        clipboardIntent = null;
+
+        const text = selectionTsv(currentRange);
+        const cells = isCut ? rangeItems(currentRange) : null;
+        const previous = document.activeElement;
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.setAttribute('readonly', '');
+        textarea.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;';
+        ignoreFocusChanges = true;
+        let copied = false;
+        try {
+            document.body.appendChild(textarea);
+            textarea.select();
+            copied = document.execCommand('copy');
+        } catch {
+            copied = false;
+        } finally {
+            textarea.remove();
+            previous?.focus?.({ preventScroll: true });
+            ignoreFocusChanges = false;
+        }
+        if (copied) {
+            setCutSource(isCut ? { cells, text } : null);
+        } else {
+            handleCopyOrCut(null, isCut);
+        }
+    }
+
     function onClipboardEvent(event) {
+        if (clipboardIntent !== null && event.type === 'copy') {
+            const isCut = clipboardIntent === 'cut';
+            clipboardIntent = null;
+            event.preventDefault();
+            handleCopyOrCut(event.clipboardData, isCut);
+            return;
+        }
         if (!gridHasKeyboard()) {
             return;
         }
@@ -931,17 +1034,18 @@ export function setupGridSelection() {
                 if (key === 'c' && window.getSelection()?.toString()) {
                     return;
                 }
+                if (key !== 'v') {
+                    event.preventDefault();
+                    copyFromKeyboard(key === 'x');
+                    return;
+                }
                 pendingClipboardKey = key;
                 setTimeout(() => {
                     if (pendingClipboardKey !== key) {
                         return;
                     }
                     pendingClipboardKey = null;
-                    if (key === 'v') {
-                        navigator.clipboard?.readText().then(pasteText, () => {});
-                    } else {
-                        handleCopyOrCut(null, key === 'x');
-                    }
+                    navigator.clipboard?.readText().then(pasteText, () => {});
                 }, 50);
                 return;
             }
@@ -1009,7 +1113,35 @@ export function setupGridSelection() {
             const field = td?.querySelector('[name="value"]');
             if (field && (field.tagName === 'TEXTAREA' || field.type === 'text')) {
                 currentRange = highlightRange(anchorCell, anchorCell);
-                openCellEditor(td, { selectAll: false, replace: true });
+                if (!cellBusy(td)) {
+                    openCellEditor(td, { selectAll: false, replace: true });
+                    return;
+                }
+                // Its save/batch is still in flight: keep the keystroke and
+                // open the cell as soon as the response has replaced it.
+                event.preventDefault();
+                const id = td.closest('tr').dataset.rowId;
+                const fieldName = td.dataset.field;
+                const typed = event.key;
+                let tries = 0;
+                const retry = () => {
+                    const cell = tdFor(id, fieldName);
+                    if (!cell) {
+                        return;
+                    }
+                    if (cellBusy(cell)) {
+                        if (++tries < 200) {
+                            setTimeout(retry, 25);
+                        }
+                        return;
+                    }
+                    openCellEditor(cell, { selectAll: false, replace: true });
+                    const input = cell.querySelector('[name="value"]');
+                    if (input && document.activeElement === input) {
+                        input.value += typed;
+                    }
+                };
+                setTimeout(retry, 25);
             }
         }
     });
