@@ -410,7 +410,12 @@ export function setupGridSelection() {
         suppressEnterKeyup = false;
     });
     document.addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter') {
+        // Only a real key press: Enter in an editor itself dispatches
+        // synthetic Escapes (closeOtherEditors) before its own keyup, and
+        // those must not re-arm the keyup handler, which would then open the
+        // cell just moved to with its value selected — so the next keystroke
+        // would wipe it.
+        if (event.isTrusted && event.key !== 'Enter') {
             suppressEnterKeyup = false;
         }
     }, true);
